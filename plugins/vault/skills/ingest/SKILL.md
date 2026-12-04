@@ -76,7 +76,8 @@ from the sections below rather than executing them.
    uncommitted with no report (`"proposal_bank": true` in its output; mention it in the digest), so the
    gate's `accept` is not refused as dirty. A non-zero exit: report it and stop.
 1. **Window** — run `scripts/journal-candidates <vault> [--today]` and
-   `scripts/source-delta <vault>`: the eligible closed day-files, the open day (if `--today`),
+   `scripts/source-delta <vault>`: the eligible closed day-files (a day-file modified within the last
+   hour is `settling` and left for the next run; do not read or mark it), the open day (if `--today`),
    and each vcs source's changed files + hunks / each destructive source's current contents.
    Deterministic; zero model judgment.
 2. **Split + label (subagents — the semantic core).** One subagent per registered source
@@ -173,8 +174,12 @@ from the sections below rather than executing them.
   coexists with real labels (a thought may be `[idea, needs-label]`). Knowledge-worthy is
   label-driven, not significance-driven: affective/state lines extract under their labels so the
   synthesizer can see patterns. The labels you define are the lever.
-- **Fields:** split-siblings share `captured:` (= day date) and get Tier-1 factual `related:`
-  links to each other — the one link class ingest may auto-create. `created:` = filing date;
+- **Fields:** every thought of a day-file shares `captured:` (= day date). **Split-siblings** are
+  thoughts split out of **one block** of the day-file (one paragraph or one bullet tree, bounded by
+  blank lines); they get Tier-1 factual `related:` links to each other — the one link class ingest
+  may auto-create. Thoughts from different blocks of the same day are not siblings and get no link:
+  the day-file is not a capture unit, and `captured:` already records the shared day. The scripts
+  refuse a link between two blocks. `created:` = filing date;
   `source: journal/YYYY-MM-DD`; no `status`, no `handled`. Bodies verbatim.
 - **Marker = per-file commit point:** `ingested: true` lands only after all of that file's
   confirmed notes are filed and verified and every routed target has succeeded. A file with a failed
@@ -306,8 +311,10 @@ reads:
 ```
 
 - `disposition`: `diary` keeps a thought in the day-file only; anything else files it.
-- `captured` is the day-file's date and is shared by split-siblings; `created` is today.
-- `related` holds split-siblings as `"[[<slug>]]"`. A note's slug is its title lowercased, every run of
+- `captured` is the day-file's date and is shared by every thought of that day; `created` is today.
+- `related` holds split-siblings only (thoughts split out of the same blank-line-bounded block of the
+  day-file), as `"[[<slug>]]"`; most thoughts have none. The run stops on a link that names no note,
+  or that joins two blocks of one day. A note's slug is its title lowercased, every run of
   characters outside `a-z0-9` turned into one hyphen, cut to 80 characters with trailing hyphens
   dropped. Build links from that rule, not from the full title, and keep titles under 80 characters so
   no link is cut short.

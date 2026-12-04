@@ -277,6 +277,9 @@ class Run:
                     continue
                 new_labels = t['ref'] not in stored or t['ref'] in self.changed
                 bad = inactive(self.bank, t['labels']) if new_labels else []
+                if new_labels and not t['labels']:
+                    self.fail(t, plain(self.routing, target), 'no labels: park a thought nothing fits under needs-label')
+                    continue
                 if bad:
                     self.fail(t, plain(self.routing, target), f'not active in the bank: {", ".join(bad)}')
                     continue
@@ -292,6 +295,10 @@ class Run:
                 self.outcome[t['ref']] = landed.get('outcome')
                 self.ok(t, plain(self.routing, target))
                 (self.written if landed['status'] == 'written' else self.skipped).append(landed['path'])
+                if landed.get('supersedes'):
+                    self.warnings.append({'ref': t['ref'], 'title': t.get('title'), 'message':
+                                          f"{landed['slug']} completes an earlier, shorter capture of the same thought: "
+                                          f"{', '.join(landed['supersedes'])} (a merge candidate; ingest retires nothing)"})
 
     def deliver_others(self, routes):
         """Then every other target, with the note's slug as the thought's id. Skipped for a note carrying an outcome:
@@ -333,7 +340,14 @@ class Run:
         return result['rewritten']
 
     def closed_candidates(self):
-        r = call([str(HERE / 'journal-candidates'), str(self.vault)])
+        """The day-files this run must account for. The model read its window some time ago, so a file that has
+        left the settle window since then is not demanded of this manifest: an hour of slack on the window."""
+        try:
+            settle = max(0.0, float(os.environ.get('VAULT_INGEST_SETTLE_SECONDS', '3600')))
+        except ValueError:
+            die('VAULT_INGEST_SETTLE_SECONDS is not a number of seconds')
+        argv = [str(HERE / 'journal-candidates'), str(self.vault)]
+        r = call(argv + (['--settle', str(settle + 3600)] if settle > 0 else []))
         if r.returncode != 0:
             die(f'journal-candidates failed: {r.stderr}')
         return json.loads(r.stdout)['closed']

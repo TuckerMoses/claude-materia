@@ -58,6 +58,9 @@ def main():
         sys.exit(f'journal-candidates timed out after {CALL_TIMEOUT}s')
     print(f"pending closed day-files: {len(cand['closed'])}"
           + (f" ({', '.join(p.split('/')[-1] for p in cand['closed'])})" if cand['closed'] else ''))
+    if cand.get('settling'):
+        print(f"settling day-files (modified too recently to drain; the next run takes them): {len(cand['settling'])}"
+              f" ({', '.join(p.split('/')[-1] for p in cand['settling'])})")
     data = yaml.safe_load((vault / '_machine' / 'ingest_paths.yml').read_text(encoding='utf-8')) or {}
     for s in registered_sources(data):
         if s['track'] == 'vcs' and s.get('last_read'):
@@ -234,6 +237,8 @@ def lens_violations(vault):
 
 def reconcile(vault, notes, bad):
     show('unparseable notes', bad)
+    show('notes with no labels (relabel-notes: needs-label parks one for review)',
+         [slug for slug, data in notes if not labels_of(data)])
     open_items = undelivered(notes)
     print(f'undelivered actionables: {len(open_items)}'
           + (' (no external target holds them; note-outcome VAULT SLUG done|dropped closes one)' if open_items else ''))
