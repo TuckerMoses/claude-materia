@@ -102,6 +102,7 @@ class Base(unittest.TestCase):
 
     def env(self, **extra):
         env = {k: v for k, v in os.environ.items() if k != 'AGENT_LIB'}
+        env['VAULT_INGEST_SETTLE_SECONDS'] = '0'  # fixtures write their day-files now; SettleGuard turns it back on
         env.update(extra)
         return env
 
@@ -114,7 +115,15 @@ class Base(unittest.TestCase):
         p.write_text(text)
         return p
 
-    def manifest(self, notes, marks=None, name='proposals.json', **extra):
+    def manifest(self, notes, marks=None, name='proposals.json', seed_days=True, **extra):
+        """SEED_DAYS: a body its day-file does not hold is appended to it first, as the capture it stands for: a
+        manifest body that is not in its day-file is refused (see Guards)."""
+        for n in notes if seed_days else []:
+            p = self.vault / f'{n.get("source", "")}.md'
+            if p.is_file() and isinstance(n.get('body'), str) and n['body'].strip():
+                text = p.read_bytes().decode()
+                if ' '.join(n['body'].split()) not in ' '.join(text.split()):
+                    p.write_bytes((text + '\n' + n['body'].strip('\n') + '\n').encode())
         path = self.run_dir / name
         path.write_text(json.dumps(dict({'notes': notes, 'mark_ingested': marks if marks is not None else [], 'advance': [], 'archive_moves': []}, **extra)))
         return path
@@ -238,6 +247,7 @@ class FileNotes(Base):
 
     def test_emitted_labels_stay_a_flow_list_and_keep_key_order(self):
         self.day(D1)
+        (self.vault / 'notes' / 'x.md').write_text('---\ntitle: x\nlabels: [idea]\nsource: elsewhere\n---\n\nx\n')
         self.dispatch([note('b', title='t', labels=['idea', 'workspace:values'], related=['[[x]]'])], [f'journal/{D1}.md'])
         text = (self.vault / 'notes' / 't.md').read_text()
         self.assertIn('labels: [idea, ', text)
@@ -1012,6 +1022,132 @@ class Proposals(Base):
     def test_gate_route_shows_labels_not_in_the_bank(self):
         r = self.script('dispatch-targets', 'route', self.vault, self.manifest([note('x', ['idea', 'roadmap'], title='t')]))
         self.assertEqual(json.loads(r.stdout)[0]['inactive'], ['roadmap'])
+
+
+class Guards(Base):
+    """What a run refuses or reports about its own input: a day-file still arriving, a body that is not in its
+    day-file, a related link that resolves nowhere or joins two blocks, a thought with no labels."""
+
+    def candidates(self, *args, **env):
+        r = self.script('journal-candidates', self.vault, *args, **env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    def test_a_day_file_modified_inside_the_settle_window_is_not_offered(self):
+        fresh, old = self.day(D1), self.day(D2)
+        os.utime(old, (time.time() - 7200, time.time() - 7200))
+        out = self.candidates(VAULT_INGEST_SETTLE_SECONDS='3600')
+        self.assertEqual(out['closed'], [f'journal/{D2}.md'])
+        self.assertEqual(out['settling'], [f'journal/{D1}.md'])
+        self.assertEqual(self.candidates('--settle', '0', VAULT_INGEST_SETTLE_SECONDS='3600')['settling'], [])
+        self.assertEqual(self.candidates()['closed'], [f'journal/{D1}.md', f'journal/{D2}.md'])  # 0 = the guard is off
+
+    def test_a_settling_day_file_is_not_held_against_the_manifest(self):
+        self.day(D1, 'one thought\n')
+        self.day(D2)  # written just now, so still settling: this manifest does not have to account for it
+        os.utime(self.vault / 'journal' / f'{D1}.md', (time.time() - 3 * 3600,) * 2)
+        r = self.script('dispatch-targets', 'run', self.vault, self.manifest([note('one thought')], [f'journal/{D1}.md'], seed_days=False),
+                        '--mode', 'silent', VAULT_INGEST_SETTLE_SECONDS='3600')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        report = json.loads(r.stdout)
+        self.assertEqual(report['held'], [])
+        self.assertEqual(report['marked'], [f'journal/{D1}.md'])
+
+    def test_status_names_the_settling_day_files(self):
+        self.day(D1)
+        out = self.script('ingest-status', self.vault, VAULT_INGEST_SETTLE_SECONDS='3600').stdout
+        self.assertTrue(out.startswith('pending closed day-files: 0'), out)
+        self.assertIn(f'settling day-files', out)
+        self.assertIn(f'{D1}.md', out)
+
+    def test_a_completed_line_names_the_shorter_capture_it_supersedes(self):
+        day = self.day(D1, 'the two models feel like they should be the s\n')
+        self.dispatch([note('the two models feel like they should be the s', title='cut')], [f'journal/{D1}.md'])
+        day.write_text('the two models feel like they should be the same\n')
+        report = self.dispatch([note('the two models feel like they should be the same', title='whole')], [f'journal/{D1}.md'])
+        self.assertEqual(report['written'], ['notes/whole.md'])
+        self.assertTrue((self.vault / 'notes' / 'cut.md').exists())  # reported, never retired
+        self.assertEqual(len(report['warnings']), 1)
+        self.assertIn('cut', report['warnings'][0]['message'])
+        self.assertIn('merge candidate', report['warnings'][0]['message'])
+
+    def test_a_body_that_is_not_in_its_day_file_stops_the_run(self):
+        self.day(D1, 'what was captured\n')
+        r = self.script('dispatch-targets', 'run', self.vault,
+                        self.manifest([note('what was summarised', title='t')], [f'journal/{D1}.md'], seed_days=False), '--mode', 'silent')
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('not verbatim text of', r.stderr)
+        self.assertEqual(list((self.vault / 'notes').iterdir()), [])
+
+    def test_a_reflowed_body_is_still_its_day_file_text(self):
+        self.day(D1, '- parent\n    - child   one\n')
+        self.dispatch([note('- parent\n  - child one\n', title='t')], [f'journal/{D1}.md'], seed_days=False)
+        self.assertTrue((self.vault / 'notes' / 't.md').exists())
+
+    def refused(self, notes, needle):
+        r = self.script('dispatch-targets', 'run', self.vault, self.manifest(notes, [f'journal/{D1}.md'], seed_days=False), '--mode', 'silent')
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(needle, r.stderr)
+        self.assertEqual(list((self.vault / 'notes').iterdir()), [])
+
+    def test_a_related_link_to_no_note_stops_the_run(self):
+        self.day(D1, 'a thought\n')
+        self.refused([note('a thought', title='t', related=['[[nowhere]]'])], 'names no note')
+        self.refused([note('a thought', title='t', related=['nowhere'])], 'is not "[[slug]]"')
+
+    def test_a_link_built_from_a_title_longer_than_its_slug_is_refused_with_the_slug(self):
+        long = 'a title that runs well past the eighty characters a slug keeps so its link is cut short in the middle'
+        full = 'a-title-that-runs-well-past-the-eighty-characters-a-slug-keeps-so-its-link-is-cut-short-in-the-middle'
+        cut = full[:80].strip('-')
+        self.day(D1, 'first half\nsecond half\n')
+        self.refused([note('first half', title=long), note('second half', title='b', related=[f'[[{full}]]'])],
+                     f'did you mean [[{cut}]]?')
+        self.dispatch([note('first half', title=long), note('second half', title='b', related=[f'[[{cut}]]'])],
+                      [f'journal/{D1}.md'], seed_days=False)
+        self.assertEqual(self.fm('b')['related'], [f'[[{cut}]]'])
+        self.assertTrue((self.vault / 'notes' / f'{cut}.md').exists())
+
+    def test_thoughts_of_two_blocks_of_one_day_are_not_siblings(self):
+        self.day(D1, 'a plan\nand its first step\n\nan unrelated film to watch\n')
+        self.refused([note('a plan', title='plan', related=['[[film]]']), note('an unrelated film to watch', title='film')],
+                     'joins two separate blocks')
+        self.dispatch([note('a plan', title='plan', related=['[[step]]']), note('and its first step', title='step', related=['[[plan]]']),
+                       note('an unrelated film to watch', title='film')], [f'journal/{D1}.md'], seed_days=False)
+        self.assertEqual(self.fm('plan')['related'], ['[[step]]'])
+        self.assertNotIn('related', self.fm('film'))
+
+    def test_a_filed_note_of_another_block_of_the_same_day_is_not_a_sibling(self):
+        self.day(D1, 'filed earlier\n\ncaptured later\n')
+        self.dispatch([note('filed earlier', title='early')], [], seed_days=False)
+        r = self.script('dispatch-targets', 'run', self.vault,
+                        self.manifest([note('captured later', title='late', related=['[[early]]'])], [f'journal/{D1}.md'], seed_days=False),
+                        '--mode', 'silent')
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('joins two separate blocks', r.stderr)
+        self.assertFalse((self.vault / 'notes' / 'late.md').exists())
+
+    def test_a_link_to_a_note_of_another_day_is_allowed(self):
+        self.day(D1, 'day one\n')
+        self.day(D2, 'day two\n')
+        self.dispatch([note('day one', title='one')], [f'journal/{D1}.md'], seed_days=False)
+        self.dispatch([note('day two', title='two', day=D2, related=['[[one]]'])], [f'journal/{D2}.md'], seed_days=False)
+        self.assertEqual(self.fm('two')['related'], ['[[one]]'])
+
+    def test_a_thought_with_no_labels_fails_alone_and_holds_its_day(self):
+        self.day(D1, 'labelled\n\nbare\n')
+        report = self.dispatch([note('labelled', title='ok'), note('bare', title='bare', labels=[])], [f'journal/{D1}.md'], seed_days=False)
+        self.assertEqual(report['written'], ['notes/ok.md'])
+        self.assertFalse((self.vault / 'notes' / 'bare.md').exists())
+        self.assertEqual(report['marked'], [])
+        self.assertIn('no labels', report['held'][0]['failed'][0]['reason'])
+
+    def test_status_lists_a_note_with_no_labels(self):
+        (self.vault / 'notes' / 'bare.md').write_text('---\ntitle: bare\nlabels: []\nsource: elsewhere\n---\n\nb\n')
+        (self.vault / 'notes' / 'fine.md').write_text('---\ntitle: fine\nlabels: [idea]\nsource: elsewhere\n---\n\nf\n')
+        out = self.script('ingest-status', self.vault).stdout
+        self.assertIn('notes with no labels', out)
+        self.assertIn('  bare', out)
+        self.assertNotIn('  fine', out)
 
 
 class FailLoud(Base):

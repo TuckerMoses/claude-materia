@@ -1,8 +1,10 @@
 """The vault's note writer, as library code: the `notes` adapter delivers through deliver(); file-notes runs the rest.
 
   lookup(vault, manifest)  -> {ref: {slug, labels, outcome} | {failed}} for thoughts already filed
-  check(vault, manifest)   -> refuses a manifest that reaches outside its bounds or carries an empty body
-  deliver(vault, thought)  -> {status: delivered, landed: {slug, path, status, outcome}} | {status: failed, reason}
+  check(vault, manifest)   -> refuses a manifest that reaches outside its bounds, carries an empty body, a body that
+                              is not in its day-file, or a related link that resolves nowhere or joins two blocks
+  deliver(vault, thought)  -> {status: delivered, landed: {slug, path, status, outcome, supersedes?}}
+                              | {status: failed, reason}
   rewrite(vault, plan)     -> {rewritten: [...], failed: [{slug, reason}]}
   finish(vault, plan)      -> markers, then watermarks, then moves; writes report.json; returns it
 
@@ -120,13 +122,106 @@ def lookup(vault, manifest):
     return out
 
 
+def squash(text):
+    return ' '.join(text.split())
+
+
+def day_text(vault, source):
+    """The text of SOURCE's day-file without its frontmatter, or None if SOURCE is not a day-file that exists here."""
+    if not isinstance(source, str) or not re.fullmatch(r'journal/\d{4}-\d{2}-\d{2}', source):
+        return None
+    try:
+        text = (vault / f'{source}.md').read_text(encoding='utf-8')
+    except (OSError, UnicodeDecodeError):
+        return None
+    head, rest = fm.split(text)
+    return text if head is None else rest
+
+
+def block_of(day, body):
+    """Which blank-line-separated block of the day-file BODY starts in, or None when that cannot be told (the first
+    line is absent, or is in more than one block)."""
+    first = next((squash(line) for line in body.splitlines() if line.strip()), '')
+    hits = [i for i, block in enumerate(re.split(r'\n[ \t]*\n', day)) if first and first in squash(block)]
+    return hits[0] if len(hits) == 1 else None
+
+
+LINK = re.compile(r'\[\[([^\]|#]+)\]\]')
+
+
+def check_related(vault, filing):
+    """A related link is model-written, so it is checked: it must name a note that exists or one this manifest files,
+    and two thoughts of one day-file may be linked only when they come from the same block of it. The day-file is
+    not a capture unit: thoughts that merely share a day share `captured`, not a link."""
+    by_slug = {slugify(n['title']): n for n in filing}
+    days = {}
+    for n in filing:
+        related = n.get('related') or []
+        if not isinstance(related, list) or not all(isinstance(x, str) for x in related):
+            raise Abort(f'related is not a list of "[[slug]]" strings for "{n["title"]}" — nothing committed')
+        for link in related:
+            m = LINK.fullmatch(link)
+            if not m:
+                raise Abort(f'related entry {link!r} of "{n["title"]}" is not "[[slug]]" — nothing committed')
+            slug = m.group(1)
+            path = vault / 'notes' / f'{slug}.md'
+            if slug not in by_slug and not path.is_file():
+                hint = slugify(slug)
+                fix = f'; did you mean [[{hint}]]?' if hint != slug and (hint in by_slug or (vault / 'notes' / f'{hint}.md').is_file()) else ''
+                raise Abort(f'related link [[{slug}]] of "{n["title"]}" names no note in notes/ and no thought of this '
+                            f'manifest (a slug is cut to 80 characters){fix} — nothing committed')
+            if slug in by_slug:
+                other_source, other_body = by_slug[slug]['source'], by_slug[slug]['body']
+            else:
+                try:
+                    text = fm.read_text(path)
+                    other_source, other_body = fm.parse(text).get('source'), fm.body_of(text)
+                except (fm.NoteError, OSError, UnicodeDecodeError):
+                    continue
+            if other_source != n['source']:
+                continue
+            if n['source'] not in days:
+                days[n['source']] = day_text(vault, n['source'])
+            day = days[n['source']]
+            if day is None:
+                continue
+            mine, theirs = block_of(day, n['body']), block_of(day, other_body)
+            if mine is not None and theirs is not None and mine != theirs:
+                raise Abort(f'related link [[{slug}]] of "{n["title"]}" joins two separate blocks of {n["source"]}: '
+                            'only thoughts split out of one block are siblings — nothing committed')
+
+
 def check(vault, manifest):
-    """Everything the run must refuse before its first write: paths out of bounds, an empty body."""
+    """Everything the run must refuse before its first write: paths out of bounds, an empty body, a body that is not
+    in the day-file it names, a related link that resolves nowhere or joins two blocks of a day."""
     check_manifest_paths(vault, manifest)
-    for n in manifest.get('notes', []):
-        if n.get('disposition') not in DIARY and not n['body'].strip():
+    filing = [n for n in manifest.get('notes', []) if n.get('disposition') not in DIARY]
+    days = {}
+    for n in filing:
+        if not n['body'].strip():
             raise Abort(f'(iron rule): empty body for "{n["title"]}" — nothing committed')
+        if n['source'] not in days:
+            days[n['source']] = day_text(vault, n['source'])
+        day = days[n['source']]
+        if day is not None and squash(n['body']) not in squash(day):
+            raise Abort(f'(iron rule): the body of "{n["title"]}" is not verbatim text of {n["source"]} — nothing committed')
+    check_related(vault, filing)
     return {'checked': True}
+
+
+def superseded(index, thought):
+    """Slugs of notes already filed from the same source whose whole body is the start of this thought's body: an
+    earlier capture of a line that was still being written. Reported, never acted on."""
+    body, out = thought['body'].strip(), []
+    for path, text in index.values():
+        head, _ = fm.split(text)
+        match = re.search(r'^source:\s*(.*?)\s*$', head or '', re.M)
+        if not match or match.group(1).strip('"\'') != thought['source']:
+            continue
+        old = fm.body_of(text).strip()
+        if len(old) >= 12 and len(old) < len(body) and body.startswith(old):
+            out.append(path.stem)
+    return sorted(out)
 
 
 DIARY = ('diary', 'diary-only', 'diary_only')
@@ -145,6 +240,7 @@ def deliver(vault, thought):
             return {'status': 'failed', 'reason': f'{index[key][0].name}: {e}'}
         return {'status': 'delivered', 'landed': {'slug': found['slug'], 'path': found['path'], 'status': 'skipped',
                                                   'outcome': found['outcome']}}
+    earlier = superseded(index, thought)
     notes_dir = vault / 'notes'
     dest, i = notes_dir / f'{slugify(thought["title"])}.md', 2
     while dest.exists():
@@ -158,8 +254,10 @@ def deliver(vault, thought):
     before, after = _ingest_keys.body_md5(thought['body'].lstrip('\n')), _ingest_keys.body_md5(fm.body_of(text))
     if before != after:
         raise Abort(f'(iron rule): body verify failed for {dest.name} (before md5 {before}, after md5 {after}) — no watermarks committed')
-    return {'status': 'delivered', 'landed': {'slug': dest.stem, 'path': f'notes/{dest.name}', 'status': 'written',
-                                              'outcome': None}}
+    landed = {'slug': dest.stem, 'path': f'notes/{dest.name}', 'status': 'written', 'outcome': None}
+    if earlier:
+        landed['supersedes'] = earlier
+    return {'status': 'delivered', 'landed': landed}
 
 
 def route_key(entry):
