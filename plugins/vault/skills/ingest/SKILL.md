@@ -218,16 +218,21 @@ the synthesizer's `resolve` review accepts or rejects them. A proposal is a name
 `when_to_apply`, an origin (`explicit` | `implicit`) and evidence: each record the verbatim trigger
 text (`quote`), its source day, and the note's slug.
 
-**The explicit request: `<label>:: <thought>`.** A journal thought that *starts* with a label name, a
-double colon and a space asks for that label on itself:
+**The explicit request: `<label>:: <thought>`.** A journal thought that *starts* with a label name and
+a double colon asks for that label on itself:
 
 ```
 gardening:: sketch the bed layout before ordering seeds
 health, todo:: book the dentist for a cleaning
+gardening::order seeds
+gardening ::order seeds
 ```
 
-- **Where it counts:** only at the very start of a thought block, and only when `::` is followed by a
-  space. A `::` anywhere else, or with no space after it (`tokio::spawn`, `std::vector`), is prose.
+- **Where it counts:** only at the very start of a thought block. Spacing around the `::` does not
+  matter: none, one or several spaces on either side all read the same (`a:: b`, `a::b`, `a :: b`). A
+  `::` anywhere else in a thought is prose. So is a thought that opens with code rather than a label:
+  a path with a second `::` (`std::collections::HashMap`), a call or generic (`tokio::spawn(…)`,
+  `Vec::<u8>`), or anything inside a code span or code block.
 - **The name** is everything before the `::`: one label name, or several separated by commas. Read it
   case-insensitively and normalise it (lowercase; a space inside a name becomes a hyphen), so a phone's
   auto-capitalised `Gardening:: …` or `Session seed:: …` still counts. After normalising, each name must
