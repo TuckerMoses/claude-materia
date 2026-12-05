@@ -33,8 +33,9 @@ evidence records are presented (single-record implicit ones wait, never expiring
 enters the bank in the same commit that deletes its proposal, and a rejected name is remembered so
 ingest does not reopen it. At ingest's interactive gate an explicit request can be accepted on the spot.
 
-**Writing a request.** It counts only at the very start of a thought, and only with a space after the
-`::`, so `tokio::spawn` in prose never triggers it. Names are read case-insensitively (a phone's
+**Writing a request.** It counts only at the very start of a thought. Spacing around the `::` does not
+matter (`gardening:: x`, `gardening::x` and `gardening :: x` are the same); a thought that opens with code
+(`std::collections::HashMap`, `tokio::spawn(…)`) is not a request. Names are read case-insensitively (a phone's
 auto-capitalised `Gardening:: …` works, and a space inside a name becomes a hyphen). Several labels go
 in a comma list: `health, todo:: book the dentist`. The prefix stays in the note body, where it is also a
 Dataview inline field.
